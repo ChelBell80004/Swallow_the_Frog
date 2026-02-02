@@ -59,6 +59,9 @@ class TripRequest(BaseModel):
     budget: Optional[str] = None
     interests: Optional[str] = None
     travel_style: Optional[str] = None
+    origin: Optional[str] = None
+    depart_date: Optional[str] = None  # YYYY-MM-DD
+    return_date: Optional[str] = None  # YYYY-MM-DD (optional for one-way)
     # Optional fields for enhanced session tracking and observability
     user_input: Optional[str] = None
     session_id: Optional[str] = None
@@ -369,6 +372,42 @@ def _with_prefix(prefix: str, summary: str) -> str:
     return _compact(text)
 
 
+AMADEUS_BASE_URL = os.getenv("AMADEUS_BASE_URL", "https://test.api.amadeus.com")
+_AMADEUS_TOKEN: Optional[str] = None
+_AMADEUS_TOKEN_EXPIRES_AT = 0.0
+
+
+def _get_amadeus_token() -> Optional[str]:
+    """Fetch and cache an Amadeus OAuth token."""
+    global _AMADEUS_TOKEN, _AMADEUS_TOKEN_EXPIRES_AT
+    client_id = os.getenv("AMADEUS_CLIENT_ID")
+    client_secret = os.getenv("AMADEUS_CLIENT_SECRET")
+    if not client_id or not client_secret:
+        return None
+
+    if _AMADEUS_TOKEN and time.time() < (_AMADEUS_TOKEN_EXPIRES_AT - 30):
+        return _AMADEUS_TOKEN
+
+    try:
+        resp = httpx.post(
+            f"{AMADEUS_BASE_URL}/v1/security/oauth2/token",
+            data={
+                "grant_type": "client_credentials",
+                "client_id": client_id,
+                "client_secret": client_secret,
+            },
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        _AMADEUS_TOKEN = payload.get("access_token")
+        expires_in = float(payload.get("expires_in", 0))
+        _AMADEUS_TOKEN_EXPIRES_AT = time.time() + max(expires_in, 0)
+        return _AMADEUS_TOKEN
+    except Exception:
+        return None
+
+
 # Tools with real API calls + LLM fallback (graceful degradation pattern)
 @tool
 def essential_info(destination: str) -> str:
@@ -457,6 +496,91 @@ def attraction_prices(destination: str, attractions: Optional[List[str]] = None)
     
     instruction = f"Share typical ticket prices and savings tips for attractions such as {focus} in {destination}."
     return _llm_fallback(instruction)
+
+
+@tool
+def flight_offers(
+    origin: Optional[str],
+    destination: Optional[str],
+    depart_date: Optional[str],
+    return_date: Optional[str] = None,
+    adults: int = 1,
+) -> str:
+    """Return a brief flight price snapshot using Amadeus when configured."""
+    if not origin or not destination or not depart_date:
+        instruction = (
+            "Provide a brief note that flight pricing needs origin, destination, and a departure date "
+            "(optionally a return date) to fetch live data."
+        )
+        return _llm_fallback(instruction)
+
+    token = _get_amadeus_token()
+    if not token:
+        instruction = (
+            f"Give a typical flight price range from {origin} to {destination} around {depart_date} "
+            f"for {adults} traveler(s). Note that live pricing is unavailable without API access."
+        )
+        return _llm_fallback(instruction)
+
+    params = {
+        "originLocationCode": origin,
+        "destinationLocationCode": destination,
+        "departureDate": depart_date,
+        "adults": adults,
+        "currencyCode": "USD",
+        "max": 3,
+    }
+    if return_date:
+        params["returnDate"] = return_date
+
+    try:
+        resp = httpx.get(
+            f"{AMADEUS_BASE_URL}/v2/shopping/flight-offers",
+            headers={"Authorization": f"Bearer {token}"},
+            params=params,
+            timeout=12.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        offers = data.get("data", [])
+        if not offers:
+            return _with_prefix(
+                "Flights",
+                f"No offers returned for {origin}→{destination} on {depart_date}.",
+            )
+
+        prices = []
+        carriers = set()
+        for offer in offers:
+            price = offer.get("price", {}).get("total")
+            currency = offer.get("price", {}).get("currency", "USD")
+            if price:
+                prices.append((price, currency))
+            for itinerary in offer.get("itineraries", []):
+                for segment in itinerary.get("segments", []):
+                    carrier = segment.get("carrierCode")
+                    if carrier:
+                        carriers.add(carrier)
+
+        prices_sorted = sorted(prices, key=lambda x: float(x[0]))
+        if prices_sorted:
+            low_price, currency = prices_sorted[0]
+            carrier_text = f" Carriers: {', '.join(sorted(carriers))}." if carriers else ""
+            return _with_prefix(
+                "Flights",
+                f"Lowest offer {origin}→{destination} on {depart_date}: {currency} {low_price}.{carrier_text}",
+            )
+
+        return _with_prefix(
+            "Flights",
+            f"Offers found but pricing details were missing for {origin}→{destination}.",
+        )
+    except Exception:
+        instruction = (
+            f"Give a typical flight price range from {origin} to {destination} around {depart_date} "
+            f"for {adults} traveler(s). Note that live pricing could not be retrieved."
+        )
+        return _llm_fallback(instruction)
 
 
 @tool
@@ -577,15 +701,27 @@ def budget_agent(state: TripState) -> TripState:
     req = state["trip_request"]
     destination, duration = req["destination"], req["duration"]
     budget = req.get("budget", "moderate")
+    origin = req.get("origin")
+    depart_date = req.get("depart_date")
+    return_date = req.get("return_date")
     prompt_t = (
         "You are a budget analyst.\n"
         "Analyze costs for {destination} over {duration} with budget: {budget}.\n"
+        "Flight details (if provided) — origin: {origin}, depart: {depart_date}, return: {return_date}.\n"
+        "If flight details are available, include airfare estimates.\n"
         "Use tools to get pricing information, then provide a detailed breakdown."
     )
-    vars_ = {"destination": destination, "duration": duration, "budget": budget}
+    vars_ = {
+        "destination": destination,
+        "duration": duration,
+        "budget": budget,
+        "origin": origin or "not provided",
+        "depart_date": depart_date or "not provided",
+        "return_date": return_date or "not provided",
+    }
     
     messages = [SystemMessage(content=prompt_t.format(**vars_))]
-    tools = [budget_basics, attraction_prices]
+    tools = [budget_basics, attraction_prices, flight_offers]
     agent = llm.bind_tools(tools)
     
     calls: List[Dict[str, Any]] = []
